@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ClinicPro - Patient Portal</title>
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- Firebase -->
+    <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js"></script>
+    <script>
+        firebase.initializeApp({
+            apiKey: "AIzaSyB6tNvKvUEDR4EEhj75X0RjqcUYGm_wIYw",
+            authDomain: "the-clinic-150fd.firebaseapp.com",
+            projectId: "the-clinic-150fd",
+            storageBucket: "the-clinic-150fd.firebasestorage.app",
+            messagingSenderId: "236067287609",
+            appId: "1:236067287609:web:8bada210066c82feb813e8"
+        });
+        const db = firebase.firestore();
+    </script>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+    const { useState, useEffect } = React;
+
+    // ===== AUTH SCREEN =====
+    function AuthScreen({ onLogin }) {
+        const [mode, setMode] = useState('login'); // 'login' | 'signup'
+        const [name, setName]   = useState('');
+        const [phone, setPhone] = useState('');
+        const [error, setError] = useState('');
+        const [loading, setLoading] = useState(false);
+
+        const handleLogin = async () => {
+            if (!phone.trim()) return setError('Please enter your phone number');
+            setLoading(true);
+            setError('');
+
+            const snap = await db.collection('patients')
+                .where('phone', '==', phone.trim())
+                .limit(1)
+                .get();
+
+            if (snap.empty) {
+                setError('No account found with this phone number. Please sign up first.');
+                setLoading(false);
+                return;
+            }
+
+            const doc = snap.docs[0];
+            const patient = { id: doc.id, ...doc.data() };
+
+            localStorage.setItem('cp_patient_id',   patient.id);
+            localStorage.setItem('cp_patient_name', patient.name);
+            setLoading(false);
+            onLogin(patient);
+        };
+
+        const handleSignup = async () => {
+            if (!name.trim() || !phone.trim()) return setError('Please enter your full name and phone number');
+            setLoading(true);
+            setError('');
+
+            // Check if phone already exists
+            const existing = await db.collection('patients')
+                .where('phone', '==', phone.trim())
+                .limit(1)
+                .get();
+
+            if (!existing.empty) {
+                setError('An account with this phone number already exists. Please log in instead.');
+                setLoading(false);
+                return;
+            }
+
+            const newId = Date.now().toString();
+            const newPatient = {
+                name: name.trim(),
+                phone: phone.trim(),
+                symptoms: '',
+                visitHistory: [],
+                createdAt: new Date().toLocaleString(),
+                age: '',
+                bloodType: ''
+            };
+
+            await db.collection('patients').doc(newId).set(newPatient);
+
+            localStorage.setItem('cp_patient_id',   newId);
+            localStorage.setItem('cp_patient_name', name.trim());
+            setLoading(false);
+            onLogin({ id: newId, ...newPatient });
+        };
+
+        return (
+            <div className="min-h-screen bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 flex items-center justify-center p-4">
+                <div className="w-full max-w-md">
+                    {/* Logo */}
+                    <div className="text-center mb-8">
+                        <h1 className="text-5xl font-black text-white mb-2">ClinicPro</h1>
+                        <p className="text-blue-300 text-lg">Patient Portal</p>
+                    </div>
+
+                    {/* Card */}
+                    <div className="bg-white rounded-2xl shadow-2xl overflow-hidden">
+                        {/* Toggle */}
+                        <div className="flex">
+                            <button
+                                onClick={() => { setMode('login'); setError(''); }}
+                                className={`flex-1 py-4 font-black text-sm transition ${mode==='login' ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-500 hover:bg-slate-200'}`}>
+                                LOG IN
+                            </button>
+                            <button
+                                onClick={() => { setMode('signup'); setError(''); }}
+                                className={`flex-1 py-4 font-black text-sm transition ${mode==='signup' ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-500 hover:bg-slate-200'}`}>
+                                SIGN UP
+                            </button>
+                        </div>
+
+                        <div className="p-8">
+                            {mode === 'login' ? (
+                                <>
+                                    <h2 className="text-2xl font-black text-slate-900 mb-1">Welcome back</h2>
+                                    <p className="text-slate-500 text-sm mb-6">Enter your phone number to access your records</p>
+
+                                    <label className="block text-sm font-bold text-slate-700 mb-2">Phone Number</label>
+                                    <input
+                                        type="tel"
+                                        value={phone}
+                                        onChange={e => setPhone(e.target.value)}
+                                        onKeyDown={e => e.key === 'Enter' && handleLogin()}
+                                        placeholder="e.g. 0591234567"
+                                        className="w-full p-3 border-2 border-slate-200 rounded-xl mb-6 focus:outline-none focus:border-blue-500 font-semibold text-lg" />
+
+                                    {error && <p className="text-red-500 text-sm mb-4 font-medium">{error}</p>}
+
+                                    <button
+                                        onClick={handleLogin}
+                                        disabled={loading}
+                                        className="w-full bg-blue-600 text-white py-4 rounded-xl font-black text-lg hover:bg-blue-700 transition disabled:opacity-50">
+                                        {loading ? 'Searching...' : 'Log In →'}
+                                    </button>
+
+                                    <p className="text-center text-slate-500 text-sm mt-4">
+                                        New patient?{' '}
+                                        <button onClick={() => { setMode('signup'); setError(''); }} className="text-blue-600 font-bold hover:underline">
+                                            Sign up here
+                                        </button>
+                                    </p>
+                                </>
+                            ) : (
+                                <>
+                                    <h2 className="text-2xl font-black text-slate-900 mb-1">Create account</h2>
+                                    <p className="text-slate-500 text-sm mb-6">Register once — access your records from any device</p>
+
+                                    <label className="block text-sm font-bold text-slate-700 mb-2">Full Name</label>
+                                    <input
+                                        type="text"
+                                        value={name}
+                                        onChange={e => setName(e.target.value)}
+                                        placeholder="e.g. Ahmad Khalil"
+                                        className="w-full p-3 border-2 border-slate-200 rounded-xl mb-4 focus:outline-none focus:border-blue-500 font-semibold" />
+
+                                    <label className="block text-sm font-bold text-slate-700 mb-2">Phone Number</label>
+                                    <input
+                                        type="tel"
+                                        value={phone}
+                                        onChange={e => setPhone(e.target.value)}
+                                        onKeyDown={e => e.key === 'Enter' && handleSignup()}
+                                        placeholder="e.g. 0591234567"
+                                        className="w-full p-3 border-2 border-slate-200 rounded-xl mb-6 focus:outline-none focus:border-blue-500 font-semibold" />
+
+                                    {error && <p className="text-red-500 text-sm mb-4 font-medium">{error}</p>}
+
+                                    <button
+                                        onClick={handleSignup}
+                                        disabled={loading}
+                                        className="w-full bg-blue-600 text-white py-4 rounded-xl font-black text-lg hover:bg-blue-700 transition disabled:opacity-50">
+                                        {loading ? 'Creating account...' : 'Sign Up →'}
+                                    </button>
+
+                                    <p className="text-center text-slate-500 text-sm mt-4">
+                                        Already registered?{' '}
+                                        <button onClick={() => { setMode('login'); setError(''); }} className="text-blue-600 font-bold hover:underline">
+                                            Log in here
+                                        </button>
+                                    </p>
+                                </>
+                            )}
+                        </div>
+                    </div>
+
+                    <p className="text-center text-slate-500 text-xs mt-6">
+                        Your data is securely stored in the cloud
+                    </p>
+                </div>
+            </div>
+        );
+    }
+
+    // ===== MAIN PORTAL =====
+    function Portal({ patient, onLogout }) {
+        const [currentPatient, setCurrentPatient] = useState(patient);
+        const [appointments, setAppointments]     = useState([]);
+        const [bills, setBills]                   = useState([]);
+        const [showAppointmentModal, setShowAppointmentModal] = useState(false);
+        const [newAppointment, setNewAppointment] = useState({ date: '', time: '', reason: '' });
+
+        useEffect(() => {
+            const unsubPatient = db.collection('patients').doc(patient.id)
+                .onSnapshot(snap => {
+                    if (snap.exists) setCurrentPatient({ id: snap.id, ...snap.data() });
+                });
+
+            const unsubAppts = db.collection('appointments')
+                .where('patientId', '==', patient.id)
+                .onSnapshot(snap => {
+                    setAppointments(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+                });
+
+            const unsubBills = db.collection('bills')
+                .where('patientId', '==', patient.id)
+                .onSnapshot(snap => {
+                    setBills(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+                });
+
+            return () => { unsubPatient(); unsubAppts(); unsubBills(); };
+        }, [patient.id]);
+
+        const requestAppointment = async () => {
+            if (!newAppointment.date || !newAppointment.time || !newAppointment.reason.trim()) return;
+            await db.collection('appointments').add({
+                patientId:   patient.id,
+                patientName: currentPatient.name,
+                date:        newAppointment.date,
+                time:        newAppointment.time,
+                reason:      newAppointment.reason,
+                status:      'Pending',
+                requestedAt: new Date().toLocaleString()
+            });
+            setNewAppointment({ date: '', time: '', reason: '' });
+            setShowAppointmentModal(false);
+        };
+
+        const cancelAppointment = async (id) => {
+            await db.collection('appointments').doc(id).delete();
+        };
+
+        return (
+            <div className="min-h-screen bg-gradient-to-br from-slate-900 via-slate-800 to-slate-900">
+                {/* Header */}
+                <div className="bg-gradient-to-r from-blue-600 to-blue-800 text-white p-6 shadow-xl">
+                    <div className="max-w-7xl mx-auto flex justify-between items-center">
+                        <div>
+                            <h1 className="text-4xl font-black">ClinicPro</h1>
+                            <p className="text-blue-200 text-sm mt-1">Welcome back, <strong>{currentPatient.name}</strong></p>
+                        </div>
+                        <button
+                            onClick={onLogout}
+                            className="bg-white/20 hover:bg-white/30 text-white px-4 py-2 rounded-lg font-bold text-sm transition">
+                            Log Out
+                        </button>
+                    </div>
+                </div>
+
+                <div className="max-w-7xl mx-auto p-6 space-y-6">
+
+                    {/* MEDICAL RECORDS */}
+                    <div className="bg-white rounded-xl shadow-xl p-8">
+                        <h2 className="text-3xl font-black text-slate-900 mb-6">Your Medical Records</h2>
+                        <div className="grid md:grid-cols-2 gap-6">
+                            <div className="p-4 bg-blue-50 rounded-lg border border-blue-200">
+                                <p className="font-bold text-slate-700">Phone</p>
+                                <p className="text-slate-600">{currentPatient.phone}</p>
+                            </div>
+                            <div className="p-4 bg-blue-50 rounded-lg border border-blue-200">
+                                <p className="font-bold text-slate-700">Age</p>
+                                <p className="text-slate-600">{currentPatient.age || 'Not specified'}</p>
+                            </div>
+                            <div className="p-4 bg-blue-50 rounded-lg border border-blue-200">
+                                <p className="font-bold text-slate-700">Blood Type</p>
+                                <p className="text-slate-600">{currentPatient.bloodType || 'Not specified'}</p>
+                            </div>
+                            <div className="p-4 bg-blue-50 rounded-lg border border-blue-200">
+                                <p className="font-bold text-slate-700">Member Since</p>
+                                <p className="text-slate-600 text-sm">{currentPatient.createdAt}</p>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* SYMPTOMS */}
+                    {currentPatient.symptoms ? (
+                        <div className="bg-white rounded-xl shadow-xl p-8">
+                            <h2 className="text-2xl font-black text-slate-900 mb-4">Current Symptoms</h2>
+                            <p className="text-slate-600 whitespace-pre-wrap">{currentPatient.symptoms}</p>
+                        </div>
+                    ) : null}
+
+                    {/* VISIT HISTORY */}
+                    {currentPatient.visitHistory?.length > 0 ? (
+                        <div className="bg-white rounded-xl shadow-xl p-8">
+                            <h2 className="text-2xl font-black text-slate-900 mb-4">Visit History</h2>
+                            <div className="space-y-4">
+                                {currentPatient.visitHistory.map((v, i) => (
+                                    <div key={i} className="p-4 bg-slate-50 rounded-lg border border-slate-200">
+                                        <p className="font-bold text-slate-900">{v.date}</p>
+                                        <p className="text-sm text-slate-600 mt-1">{v.notes}</p>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    ) : null}
+
+                    {/* BILLS */}
+                    <div className="bg-white rounded-xl shadow-xl p-8">
+                        <h2 className="text-3xl font-black text-slate-900 mb-6">Your Bills</h2>
+                        {bills.length === 0 ? (
+                            <p className="text-center py-12 text-slate-500 text-lg">No bills yet.</p>
+                        ) : (
+                            <div className="space-y-4">
+                                {bills.map(bill => (
+                                    <div key={bill.id} className={`p-4 rounded-lg border-l-4 ${bill.status==='Paid'?'border-green-500 bg-green-50':'border-orange-500 bg-orange-50'}`}>
+                                        <div className="flex justify-between items-center">
+                                            <div>
+                                                <p className="font-bold text-lg text-slate-900">{bill.service}</p>
+                                                <p className="text-xs text-slate-500 mt-1">{bill.date}</p>
+                                            </div>
+                                            <div className="text-right">
+                                                <p className="text-2xl font-black text-slate-900">${Number(bill.amount).toFixed(2)}</p>
+                                                <span className={`inline-block px-3 py-1 rounded-full text-xs font-bold mt-1 ${bill.status==='Paid'?'bg-green-200 text-green-700':'bg-orange-200 text-orange-700'}`}>
+                                                    {bill.status==='Paid'?'✅ PAID':'⚠️ UNPAID'}
+                                                </span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+
+                    {/* APPOINTMENTS */}
+                    <div className="bg-white rounded-xl shadow-xl p-8">
+                        <div className="flex justify-between items-center mb-6">
+                            <h2 className="text-3xl font-black text-slate-900">Your Appointments</h2>
+                            <button onClick={() => setShowAppointmentModal(true)}
+                                className="bg-blue-600 text-white px-6 py-3 rounded-lg font-bold hover:bg-blue-700 transition shadow-lg">
+                                + Schedule
+                            </button>
+                        </div>
+
+                        {appointments.length === 0 ? (
+                            <p className="text-center py-12 text-slate-500 text-lg">No appointments yet. Schedule one to get started!</p>
+                        ) : (
+                            <div className="space-y-4">
+                                {appointments.map(appt => (
+                                    <div key={appt.id} className={`p-4 rounded-lg border ${appt.status==='Accepted'?'border-green-300 bg-green-50':appt.status==='Rejected'?'border-red-300 bg-red-50':'border-blue-300 bg-blue-50'}`}>
+                                        <div className="flex justify-between items-start mb-3">
+                                            <div>
+                                                <p className="font-bold text-slate-900 text-lg">{appt.date} at {appt.time}</p>
+                                                <p className="text-sm text-slate-600 mt-1"><strong>Reason:</strong> {appt.reason}</p>
+                                                <p className="text-xs text-slate-500 mt-1">Requested: {appt.requestedAt}</p>
+                                            </div>
+                                            <span className={`px-3 py-1 rounded-full text-xs font-bold whitespace-nowrap ml-4 ${appt.status==='Accepted'?'bg-green-200 text-green-700':appt.status==='Rejected'?'bg-red-200 text-red-700':'bg-blue-200 text-blue-700'}`}>
+                                                {appt.status==='Accepted'?'✅ ACCEPTED':appt.status==='Rejected'?'❌ REJECTED':'⏳ PENDING'}
+                                            </span>
+                                        </div>
+                                        {appt.status==='Pending' && (
+                                            <button onClick={() => cancelAppointment(appt.id)}
+                                                className="w-full bg-slate-200 text-slate-700 px-3 py-2 rounded font-bold hover:bg-slate-300 transition text-sm">
+                                                Cancel Request
+                                            </button>
+                                        )}
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                </div>
+
+                {/* APPOINTMENT MODAL */}
+                {showAppointmentModal && (
+                    <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
+                        <div className="bg-white rounded-xl p-8 max-w-md w-full shadow-2xl">
+                            <h3 className="text-2xl font-black mb-4 text-slate-900">Request Appointment</h3>
+
+                            <label className="block mb-2 font-bold text-slate-700 text-sm">Date</label>
+                            <input type="date" value={newAppointment.date}
+                                onChange={e => setNewAppointment({...newAppointment, date: e.target.value})}
+                                className="w-full p-3 border-2 border-slate-200 rounded-xl mb-4 focus:outline-none focus:border-blue-500" />
+
+                            <label className="block mb-2 font-bold text-slate-700 text-sm">Time</label>
+                            <input type="time" value={newAppointment.time}
+                                onChange={e => setNewAppointment({...newAppointment, time: e.target.value})}
+                                className="w-full p-3 border-2 border-slate-200 rounded-xl mb-4 focus:outline-none focus:border-blue-500" />
+
+                            <label className="block mb-2 font-bold text-slate-700 text-sm">Reason for Visit</label>
+                            <textarea value={newAppointment.reason}
+                                onChange={e => setNewAppointment({...newAppointment, reason: e.target.value})}
+                                placeholder="e.g., Checkup, Consultation..."
+                                rows="3"
+                                className="w-full p-3 border-2 border-slate-200 rounded-xl mb-6 focus:outline-none focus:border-blue-500"></textarea>
+
+                            <div className="flex gap-3">
+                                <button onClick={() => setShowAppointmentModal(false)}
+                                    className="flex-1 bg-slate-200 text-slate-700 px-4 py-3 rounded-xl font-bold hover:bg-slate-300">
+                                    Cancel
+                                </button>
+                                <button onClick={requestAppointment}
+                                    className="flex-1 bg-blue-600 text-white px-4 py-3 rounded-xl font-bold hover:bg-blue-700">
+                                    Request
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                )}
+            </div>
+        );
+    }
+
+    // ===== ROOT APP =====
+    function App() {
+        const [patient, setPatient] = useState(null);
+        const [checking, setChecking] = useState(true);
+
+        // Auto-login if localStorage has a saved session
+        useEffect(() => {
+            const savedId = localStorage.getItem('cp_patient_id');
+            if (savedId) {
+                db.collection('patients').doc(savedId).get().then(snap => {
+                    if (snap.exists) {
+                        setPatient({ id: snap.id, ...snap.data() });
+                    } else {
+                        // ID in storage no longer exists in DB — clear it
+                        localStorage.removeItem('cp_patient_id');
+                        localStorage.removeItem('cp_patient_name');
+                    }
+                    setChecking(false);
+                });
+            } else {
+                setChecking(false);
+            }
+        }, []);
+
+        const handleLogin = (p) => setPatient(p);
+
+        const handleLogout = () => {
+            localStorage.removeItem('cp_patient_id');
+            localStorage.removeItem('cp_patient_name');
+            setPatient(null);
+        };
+
+        if (checking) return (
+            <div className="min-h-screen bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 flex items-center justify-center">
+                <p className="text-white text-2xl font-black">ClinicPro...</p>
+            </div>
+        );
+
+        if (!patient) return <AuthScreen onLogin={handleLogin} />;
+        return <Portal patient={patient} onLogout={handleLogout} />;
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+</script>
+</body>
+</html>
