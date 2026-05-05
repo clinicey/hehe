@@ -7,6 +7,7 @@
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
     <script>
         firebase.initializeApp({
             apiKey: "AIzaSyB6tNvKvUEDR4EEhj75X0RjqcUYGm_wIYw",
@@ -16,13 +17,152 @@
             messagingSenderId: "236067287609",
             appId: "1:236067287609:web:8bada210066c82feb813e8"
         });
-        const db = firebase.firestore();
+        const db   = firebase.firestore();
+        const auth = firebase.auth();
+
     </script>
 </head>
 <body class="bg-gradient-to-br from-slate-900 via-slate-800 to-slate-900 min-h-screen">
 <div id="root"></div>
+<div id="gate" style="display:none" class="fixed inset-0 bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 flex items-center justify-center p-4 z-50">
+    <div class="w-full max-w-sm">
+        <div class="text-center mb-8">
+            <h1 class="text-5xl font-black text-white mb-2">ClinicPro</h1>
+            <p class="text-blue-300">Staff Terminal</p>
+        </div>
+        <div class="bg-white rounded-2xl shadow-2xl p-8">
+            <h2 class="text-2xl font-black text-slate-900 mb-1">Staff Access</h2>
+            <p class="text-slate-500 text-sm mb-6">Enter the staff password to continue</p>
+            <label class="block text-sm font-bold text-slate-700 mb-2">Password</label>
+            <input type="password" id="staffPasswordInput" placeholder="Enter staff password"
+                onkeydown="if(event.key==='Enter') checkStaffPassword()"
+                class="w-full p-3 border-2 border-slate-200 rounded-xl mb-3 focus:outline-none focus:border-blue-500 font-semibold text-lg" />
+            <p id="staffPasswordError" class="text-red-500 text-sm mb-4 hidden">Incorrect password. Try again.</p>
+            <button id="loginBtn" onclick="checkStaffPassword()"
+                class="w-full bg-blue-600 text-white py-4 rounded-xl font-black text-lg hover:bg-blue-700 transition">
+                Enter →
+            </button>
+        </div>
+    </div>
+</div>
 <script>
-    // ===== STATE =====
+    // ── Security config ───────────────────────────────────────────────────────
+    // SHA-256 hash of the staff password (never store the plaintext here).
+    // To change the password: run  crypto.subtle.digest('SHA-256', new TextEncoder().encode('newpassword'))
+    // then copy the hex output and paste it below.
+    const STAFF_PASSWORD_HASH = 'a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3'; // hash of '123'
+
+    const MAX_ATTEMPTS   = 5;       // lockout after this many wrong guesses
+    const LOCKOUT_MS     = 30000;   // 30-second lockout
+    const SESSION_KEY    = 'staff_session_token';
+    const SESSION_SECRET = 'staff_session_secret';
+
+    // ── Brute-force state (kept only in memory — resets on page refresh) ──────
+    let failedAttempts = 0;
+    let lockedUntil   = 0;
+
+    // ── Crypto helpers ────────────────────────────────────────────────────────
+    async function sha256hex(str) {
+        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+        return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2,'0')).join('');
+    }
+
+    function randomHex(bytes = 32) {
+        return Array.from(crypto.getRandomValues(new Uint8Array(bytes)))
+            .map(b => b.toString(16).padStart(2,'0')).join('');
+    }
+
+    // ── Session verification (HMAC-like: token = SHA-256(secret + pageOrigin)) ─
+    async function createSession() {
+        const secret = randomHex(32);
+        const token  = await sha256hex(secret + location.origin);
+        sessionStorage.setItem(SESSION_SECRET, secret);
+        sessionStorage.setItem(SESSION_KEY,    token);
+    }
+
+    async function isSessionValid() {
+        const secret = sessionStorage.getItem(SESSION_SECRET);
+        const token  = sessionStorage.getItem(SESSION_KEY);
+        if (!secret || !token) return false;
+        const expected = await sha256hex(secret + location.origin);
+        // Constant-time comparison to resist timing attacks
+        if (expected.length !== token.length) return false;
+        let diff = 0;
+        for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ token.charCodeAt(i);
+        return diff === 0;
+    }
+
+    function clearSession() {
+        sessionStorage.removeItem(SESSION_KEY);
+        sessionStorage.removeItem(SESSION_SECRET);
+    }
+
+    // ── Gate UI helpers ───────────────────────────────────────────────────────
+    function showLockoutMessage(remaining) {
+        const err = document.getElementById('staffPasswordError');
+        err.textContent = `Too many failed attempts. Try again in ${Math.ceil(remaining / 1000)}s.`;
+        err.classList.remove('hidden');
+        const btn = document.getElementById('loginBtn');
+        if (btn) { btn.disabled = true; btn.classList.add('opacity-50','cursor-not-allowed'); }
+        const countdown = setInterval(() => {
+            const left = lockedUntil - Date.now();
+            if (left <= 0) {
+                clearInterval(countdown);
+                err.classList.add('hidden');
+                if (btn) { btn.disabled = false; btn.classList.remove('opacity-50','cursor-not-allowed'); }
+                document.getElementById('staffPasswordInput').focus();
+            } else {
+                err.textContent = `Too many failed attempts. Try again in ${Math.ceil(left / 1000)}s.`;
+            }
+        }, 500);
+    }
+
+    // ── Password check ────────────────────────────────────────────────────────
+    async function checkStaffPassword() {
+        // Lockout check
+        if (Date.now() < lockedUntil) { showLockoutMessage(lockedUntil - Date.now()); return; }
+
+        const input    = document.getElementById('staffPasswordInput').value;
+        const inputHash = await sha256hex(input);
+        document.getElementById('staffPasswordInput').value = ''; // wipe input immediately
+
+        if (inputHash === STAFF_PASSWORD_HASH) {
+            failedAttempts = 0;
+            await createSession();
+            await auth.signInAnonymously();
+            document.getElementById('gate').style.display = 'none';
+            document.getElementById('root').style.display = 'block';
+            initApp();
+        } else {
+            failedAttempts++;
+            if (failedAttempts >= MAX_ATTEMPTS) {
+                lockedUntil = Date.now() + LOCKOUT_MS;
+                showLockoutMessage(LOCKOUT_MS);
+            } else {
+                const err = document.getElementById('staffPasswordError');
+                const left = MAX_ATTEMPTS - failedAttempts;
+                err.textContent = `Incorrect password. ${left} attempt${left===1?'':'s'} remaining.`;
+                err.classList.remove('hidden');
+            }
+            document.getElementById('staffPasswordInput').focus();
+        }
+    }
+
+    window.addEventListener('DOMContentLoaded', async () => {
+        if (await isSessionValid()) {
+            await auth.signInAnonymously();
+            document.getElementById('gate').style.display = 'none';
+            document.getElementById('root').style.display = 'block';
+            initApp();
+        } else {
+            clearSession(); // wipe any tampered/stale tokens
+            document.getElementById('gate').style.display = 'flex';
+            document.getElementById('root').style.display = 'none';
+            setTimeout(() => document.getElementById('staffPasswordInput')?.focus(), 100);
+        }
+    });
+
+    // ── App state (global to avoid ReferenceErrors) ───────────────────────────
     let allPatients      = [];
     let bills            = [];
     let appointments     = [];
@@ -32,312 +172,384 @@
     let showPatientModal = false;
     let selectedPatient  = null;
     let billFormData     = { patientId: '', patientName: '', service: '', amount: '' };
+    let billSearchInput  = '';
 
-    // ===== RENDER =====
-    const render = () => {
-        const filtered = allPatients.filter(p =>
-            p.name.toLowerCase().includes(patientSearch.toLowerCase()) ||
-            (p.phone || '').includes(patientSearch)
-        );
+    function initApp() {
+        const render = (focusId) => {
+            const filtered = allPatients.filter(p =>
+                p.name.toLowerCase().includes(patientSearch.toLowerCase()) ||
+                (p.phone || '').includes(patientSearch)
+            );
 
-        document.getElementById('root').innerHTML = `
-        <div class="min-h-screen">
+            const billSuggestions = billSearchInput.length > 0 
+                ? allPatients.filter(p => 
+                    p.name.toLowerCase().includes(billSearchInput.toLowerCase()) || 
+                    (p.phone || '').includes(billSearchInput)
+                ).slice(0, 5) 
+                : [];
 
-            <!-- HEADER -->
-            <div class="bg-gradient-to-r from-blue-600 to-blue-800 text-white p-6 shadow-xl">
-                <div class="max-w-7xl mx-auto flex justify-between items-center">
-                    <div>
-                        <h1 class="text-4xl font-black">ClinicPro</h1>
-                        <p class="text-blue-100">Staff Terminal</p>
-                    </div>
-                    <button onclick="openAddBillModal()" class="bg-white text-blue-600 px-6 py-3 rounded-lg font-black hover:bg-blue-50 shadow-lg">
-                        ➕ Add Bill
-                    </button>
-                </div>
-            </div>
+            const pendingAppts = appointments.filter(a => a.status === 'Pending');
+            const scheduledAppts = appointments
+                .filter(a => a.status === 'Accepted')
+                .sort((a, b) => {
+                    const dateA = new Date(`${a.date} ${a.time}`);
+                    const dateB = new Date(`${b.date} ${b.time}`);
+                    return dateA - dateB;
+                });
 
-            <!-- TABS -->
-            <div class="max-w-7xl mx-auto p-6">
-                <div class="flex gap-4 mb-6">
-                    ${['patients','bills','appointments'].map(tab => `
-                        <button onclick="switchTab('${tab}')"
-                            class="px-6 py-3 rounded-lg font-bold transition ${activeTab===tab?'bg-blue-600 text-white':'bg-white text-slate-700'}">
-                            ${tab==='patients' ? `👥 Patients (${allPatients.length})`
-                            : tab==='bills'    ? `💰 Bills (${bills.length})`
-                            : `📅 Appointments (${appointments.length})`}
+            document.getElementById('root').innerHTML = `
+            <div class="min-h-screen">
+                <div class="bg-gradient-to-r from-blue-600 to-blue-800 text-white p-6 shadow-xl">
+                    <div class="max-w-7xl mx-auto flex justify-between items-center">
+                        <div>
+                            <h1 class="text-4xl font-black">ClinicPro</h1>
+                            <p class="text-blue-100">Staff Terminal</p>
+                        </div>
+                        <button onclick="openAddBillModal()" class="bg-white text-blue-600 px-6 py-3 rounded-lg font-black hover:bg-blue-50 shadow-lg">
+                            ➕ Add Bill
                         </button>
-                    `).join('')}
+                    </div>
                 </div>
 
-                <!-- PATIENTS TAB -->
-                ${activeTab==='patients' ? `
-                <div class="bg-white rounded-xl shadow-xl p-8">
-                    <div class="flex justify-between items-center mb-6">
-                        <h2 class="text-3xl font-black text-slate-900">Patient Records</h2>
-                        <span class="text-sm text-slate-500 font-medium">${filtered.length} of ${allPatients.length} patients</span>
+                <div class="max-w-7xl mx-auto p-6">
+                    <div class="flex flex-wrap gap-4 mb-6">
+                        <button onclick="switchTab('patients')"
+                            class="px-6 py-3 rounded-lg font-bold transition ${activeTab==='patients'?'bg-blue-600 text-white':'bg-white text-slate-700'}">
+                            👥 Patients (${allPatients.length})
+                        </button>
+                        <button onclick="switchTab('bills')"
+                            class="px-6 py-3 rounded-lg font-bold transition ${activeTab==='bills'?'bg-blue-600 text-white':'bg-white text-slate-700'}">
+                            💰 Bills (${bills.length})
+                        </button>
+                        <button onclick="switchTab('requests')"
+                            class="px-6 py-3 rounded-lg font-bold transition ${activeTab==='requests'?'bg-blue-600 text-white':'bg-white text-slate-700'}">
+                            📩 Requests (${pendingAppts.length})
+                        </button>
+                        <button onclick="switchTab('schedule')"
+                            class="px-6 py-3 rounded-lg font-bold transition ${activeTab==='schedule'?'bg-blue-600 text-white':'bg-white text-slate-700'}">
+                            📅 Schedule (${scheduledAppts.length})
+                        </button>
                     </div>
 
-                    <!-- SEARCH BAR -->
-                    <div class="relative mb-6">
-                        <span class="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400">🔍</span>
-                        <input
-                            type="text"
-                            id="patientSearchInput"
-                            value="${patientSearch.replace(/"/g, '&quot;')}"
-                            oninput="updateSearch(this.value)"
-                            placeholder="Search by name or phone..."
-                            class="w-full pl-12 pr-10 py-3 border-2 border-slate-200 rounded-xl focus:outline-none focus:border-blue-500 text-slate-700 font-medium"
-                        />
-                        ${patientSearch ? `<button onclick="clearSearch()" class="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 font-black text-lg leading-none">✕</button>` : ''}
-                    </div>
+                    ${activeTab==='patients' ? `
+                    <div class="bg-white rounded-xl shadow-xl p-8">
+                        <div class="flex justify-between items-center mb-6">
+                            <h2 class="text-3xl font-black text-slate-900">Patient Records</h2>
+                            <span class="text-sm text-slate-500 font-medium">${filtered.length} of ${allPatients.length} patients</span>
+                        </div>
 
-                    ${allPatients.length===0
-                        ? `<p class="text-center py-12 text-slate-500">No patients yet</p>`
-                        : filtered.length===0
-                        ? `<div class="text-center py-12">
-                               <p class="text-slate-500 text-lg mb-2">No patients match "<strong>${patientSearch}</strong>"</p>
-                               <button onclick="clearSearch()" class="text-blue-600 font-bold hover:underline text-sm">Clear search</button>
-                           </div>`
-                        : `<div class="space-y-4">
-                            ${filtered.map(p => `
-                            <div class="p-4 rounded-lg border border-slate-300 bg-slate-50">
+                        <div class="relative mb-6">
+                            <span class="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400">🔍</span>
+                            <input
+                                type="text"
+                                id="patientSearchInput"
+                                value="${patientSearch.replace(/"/g, '&quot;')}"
+                                oninput="updateSearch(this.value)"
+                                placeholder="Search by name or phone..."
+                                class="w-full pl-12 pr-10 py-3 border-2 border-slate-200 rounded-xl focus:outline-none focus:border-blue-500 text-slate-700 font-medium"
+                            />
+                            ${patientSearch ? `<button onclick="clearSearch()" class="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 font-black text-lg leading-none">✕</button>` : ''}
+                        </div>
+
+                        ${allPatients.length===0
+                            ? `<p class="text-center py-12 text-slate-500">No patients yet</p>`
+                            : filtered.length===0
+                            ? `<div class="text-center py-12">
+                                   <p class="text-slate-500 text-lg mb-2">No patients match "<strong>${patientSearch}</strong>"</p>
+                                   <button onclick="clearSearch()" class="text-blue-600 font-bold hover:underline text-sm">Clear search</button>
+                               </div>`
+                            : `<div class="space-y-4">
+                                ${filtered.map(p => `
+                                <div class="p-4 rounded-lg border border-slate-300 bg-slate-50">
+                                    <div class="flex justify-between items-center">
+                                        <div>
+                                            <p class="font-bold text-lg text-slate-900">${p.name}</p>
+                                            <p class="text-sm text-slate-600">📱 ${p.phone}</p>
+                                            <p class="text-[10px] text-slate-400 uppercase mt-1">ID: ${p.id}</p>
+                                        </div>
+                                        <button onclick="editPatient('${p.id}')" class="bg-blue-600 text-white px-5 py-2.5 rounded-lg font-bold hover:bg-blue-700 transition">
+                                            📝 View/Edit Report
+                                        </button>
+                                    </div>
+                                </div>`).join('')}
+                               </div>`
+                        }
+                    </div>` : ''}
+
+                    ${activeTab==='bills' ? `
+                    <div class="bg-white rounded-xl shadow-xl p-8">
+                        <h2 class="text-3xl font-black text-slate-900 mb-6">Bills</h2>
+                        ${bills.length===0 ? `<p class="text-center py-12 text-slate-500">No bills yet</p>` : `
+                        <div class="space-y-4">
+                            ${bills.map(b => `
+                            <div class="p-4 rounded-lg border-l-4 ${b.status==='Paid'?'border-green-500 bg-green-50':'border-orange-500 bg-orange-50'}">
                                 <div class="flex justify-between items-start mb-3">
                                     <div>
-                                        <p class="font-bold text-lg text-slate-900">${p.name}</p>
-                                        <p class="text-sm text-slate-600">📱 ${p.phone}</p>
-                                        <p class="text-xs text-slate-500 mt-1">Registered: ${p.createdAt}</p>
+                                        <p class="font-bold text-lg">${b.patientName}</p>
+                                        <p class="text-sm text-slate-600">${b.service}</p>
                                     </div>
-                                    <button onclick="editPatient('${p.id}')" class="bg-blue-600 text-white px-4 py-2 rounded font-bold hover:bg-blue-700">
-                                        📝 Edit Records
-                                    </button>
-                                </div>
-                                <div class="grid grid-cols-3 gap-2 text-sm">
-                                    <div class="p-2 bg-white rounded border">
-                                        <p class="font-semibold text-slate-700">Age</p>
-                                        <p class="text-slate-600">${p.age||'-'}</p>
-                                    </div>
-                                    <div class="p-2 bg-white rounded border">
-                                        <p class="font-semibold text-slate-700">Blood Type</p>
-                                        <p class="text-slate-600">${p.bloodType||'-'}</p>
-                                    </div>
-                                    <div class="p-2 bg-white rounded border">
-                                        <p class="font-semibold text-slate-700">Visits</p>
-                                        <p class="text-slate-600">${p.visitHistory?.length||0}</p>
+                                    <div class="text-right">
+                                        <p class="text-3xl font-black">$${Number(b.amount).toFixed(2)}</p>
+                                        <span class="inline-block px-3 py-1 rounded-full text-xs font-bold mt-1 ${b.status==='Paid'?'bg-green-200 text-green-700':'bg-orange-200 text-orange-700'}">
+                                            ${b.status==='Paid'?'✅ PAID':'⚠️ UNPAID'}
+                                        </span>
                                     </div>
                                 </div>
-                                ${p.symptoms ? `
-                                <div class="mt-3 p-2 bg-yellow-50 rounded border border-yellow-200">
-                                    <p class="font-semibold text-xs text-slate-700">Current Symptoms</p>
-                                    <p class="text-slate-600 text-sm">${p.symptoms}</p>
-                                </div>` : ''}
+                                <div class="flex gap-2">
+                                    ${b.status==='Unpaid'?`<button onclick="markPaid('${b.id}')" class="flex-1 bg-green-600 text-white px-3 py-2 rounded text-sm font-bold hover:bg-green-700">✓ Mark Paid</button>`:''}
+                                    <button onclick="deleteBill('${b.id}')" class="flex-1 bg-red-600 text-white px-3 py-2 rounded text-sm font-bold hover:bg-red-700">🗑️ Delete</button>
+                                </div>
                             </div>`).join('')}
-                           </div>`
-                    }
-                </div>` : ''}
-
-                <!-- BILLS TAB -->
-                ${activeTab==='bills' ? `
-                <div class="bg-white rounded-xl shadow-xl p-8">
-                    <h2 class="text-3xl font-black text-slate-900 mb-6">Bills</h2>
-                    ${bills.length===0 ? `<p class="text-center py-12 text-slate-500">No bills yet</p>` : `
-                    <div class="space-y-4">
-                        ${bills.map(b => `
-                        <div class="p-4 rounded-lg border-l-4 ${b.status==='Paid'?'border-green-500 bg-green-50':'border-orange-500 bg-orange-50'}">
-                            <div class="flex justify-between items-start mb-3">
-                                <div>
-                                    <p class="font-bold text-lg">${b.patientName}</p>
-                                    <p class="text-sm text-slate-600">${b.service}</p>
-                                </div>
-                                <div class="text-right">
-                                    <p class="text-3xl font-black">$${Number(b.amount).toFixed(2)}</p>
-                                    <span class="inline-block px-3 py-1 rounded-full text-xs font-bold mt-1 ${b.status==='Paid'?'bg-green-200 text-green-700':'bg-orange-200 text-orange-700'}">
-                                        ${b.status==='Paid'?'✅ PAID':'⚠️ UNPAID'}
-                                    </span>
-                                </div>
-                            </div>
-                            <div class="flex gap-2">
-                                ${b.status==='Unpaid'?`<button onclick="markPaid('${b.id}')" class="flex-1 bg-green-600 text-white px-3 py-2 rounded text-sm font-bold hover:bg-green-700">✓ Mark Paid</button>`:''}
-                                <button onclick="deleteBill('${b.id}')" class="flex-1 bg-red-600 text-white px-3 py-2 rounded text-sm font-bold hover:bg-red-700">🗑️ Delete</button>
-                            </div>
-                        </div>`).join('')}
-                    </div>`}
-                </div>` : ''}
-
-                <!-- APPOINTMENTS TAB -->
-                ${activeTab==='appointments' ? `
-                <div class="bg-white rounded-xl shadow-xl p-8">
-                    <h2 class="text-3xl font-black text-slate-900 mb-6">Appointments</h2>
-                    ${appointments.length===0 ? `<p class="text-center py-12 text-slate-500">No appointments yet</p>` : `
-                    <div class="space-y-4">
-                        ${appointments.map(a => `
-                        <div class="p-4 rounded-lg border ${a.status==='Pending'?'border-blue-300 bg-blue-50':a.status==='Accepted'?'border-green-300 bg-green-50':'border-red-300 bg-red-50'}">
-                            <div class="flex justify-between items-start mb-3">
-                                <div>
-                                    <p class="font-bold text-lg">${a.patientName}</p>
-                                    <p class="text-sm text-slate-600">${a.date} at ${a.time}</p>
-                                    <p class="text-sm text-slate-600">Reason: ${a.reason}</p>
-                                </div>
-                                <span class="px-3 py-1 rounded-full text-xs font-bold whitespace-nowrap ml-4 ${a.status==='Pending'?'bg-blue-200 text-blue-700':a.status==='Accepted'?'bg-green-200 text-green-700':'bg-red-200 text-red-700'}">
-                                    ${a.status==='Pending'?'⏳ PENDING':a.status==='Accepted'?'✅ ACCEPTED':'❌ REJECTED'}
-                                </span>
-                            </div>
-                            <div class="flex gap-2">
-                                ${a.status==='Pending'?`
-                                <button onclick="acceptAppt('${a.id}')" class="flex-1 bg-green-600 text-white px-3 py-2 rounded text-sm font-bold hover:bg-green-700">✓ Accept</button>
-                                <button onclick="rejectAppt('${a.id}')" class="flex-1 bg-red-600 text-white px-3 py-2 rounded text-sm font-bold hover:bg-red-700">✕ Reject</button>`:''}
-                                <button onclick="deleteAppt('${a.id}')" class="flex-1 bg-slate-600 text-white px-3 py-2 rounded text-sm font-bold hover:bg-slate-700">🗑️ Delete</button>
-                            </div>
-                        </div>`).join('')}
-                    </div>`}
-                </div>` : ''}
-            </div>
-
-            <!-- ADD BILL MODAL -->
-            ${showAddBillModal ? `
-            <div class="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
-                <div class="bg-white rounded-xl p-8 max-w-md w-full shadow-2xl">
-                    <h3 class="text-2xl font-black mb-4 text-slate-900">Add Bill</h3>
-                    <select id="billPatientSelect" onchange="selectPatientForBill(this.value)" class="w-full p-3 border rounded-lg mb-3">
-                        <option value="">Select Patient...</option>
-                        ${allPatients.map(p=>`<option value="${p.id}">${p.name} — ${p.phone}</option>`).join('')}
-                    </select>
-                    <input type="text" id="billService" placeholder="Service" class="w-full p-3 border rounded-lg mb-3" />
-                    <input type="number" id="billAmount" placeholder="Amount ($)" class="w-full p-3 border rounded-lg mb-6" />
-                    <div class="flex gap-3">
-                        <button onclick="closeAddBillModal()" class="flex-1 bg-slate-200 text-slate-700 px-4 py-3 rounded-lg font-bold">Cancel</button>
-                        <button onclick="createBill()" class="flex-1 bg-blue-600 text-white px-4 py-3 rounded-lg font-bold hover:bg-blue-700">Create Bill</button>
-                    </div>
-                </div>
-            </div>` : ''}
-
-            <!-- EDIT PATIENT MODAL -->
-            ${showPatientModal && selectedPatient ? `
-            <div class="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
-                <div class="bg-white rounded-xl p-8 max-w-2xl w-full shadow-2xl max-h-[90vh] overflow-y-auto">
-                    <h3 class="text-2xl font-black mb-4 text-slate-900">Edit: ${selectedPatient.name}</h3>
-                    <div class="grid grid-cols-2 gap-3 mb-4">
-                        <div>
-                            <label class="block text-sm font-bold mb-1">Phone (from signup)</label>
-                            <input type="text" value="${selectedPatient.phone}" disabled class="w-full p-2 border rounded bg-slate-100 text-slate-600" />
-                        </div>
-                        <input type="text" id="patientAge" placeholder="Age" value="${selectedPatient.age||''}" class="p-2 border rounded" />
-                    </div>
-                    <input type="text" id="patientBlood" placeholder="Blood Type" value="${selectedPatient.bloodType||''}" class="w-full p-2 border rounded mb-4" />
-                    <label class="block font-bold mb-2 text-slate-700">Symptoms</label>
-                    <textarea id="patientSymptoms" class="w-full p-3 border rounded mb-4" rows="3">${selectedPatient.symptoms||''}</textarea>
-                    <label class="block font-bold mb-2 text-slate-700">Add Visit Note</label>
-                    <textarea id="visitNote" placeholder="Visit notes..." class="w-full p-3 border rounded mb-3" rows="2"></textarea>
-                    <button onclick="addVisitNote()" class="w-full bg-green-600 text-white px-3 py-2 rounded font-bold hover:bg-green-700 mb-4">
-                        ➕ Add to Visit History
-                    </button>
-                    ${selectedPatient.visitHistory?.length > 0 ? `
-                    <label class="block font-bold mb-2 text-slate-700">Visit History</label>
-                    <div class="space-y-2 mb-4 max-h-48 overflow-y-auto">
-                        ${selectedPatient.visitHistory.map(v=>`
-                        <div class="p-2 bg-slate-100 rounded text-sm">
-                            <p class="font-semibold">${v.date}</p>
-                            <p>${v.notes}</p>
-                        </div>`).join('')}
+                        </div>`}
                     </div>` : ''}
-                    <div class="flex gap-3">
-                        <button onclick="closePatientModal()" class="flex-1 bg-slate-200 text-slate-700 px-4 py-3 rounded-lg font-bold">Cancel</button>
-                        <button onclick="savePatientChanges()" class="flex-1 bg-blue-600 text-white px-4 py-3 rounded-lg font-bold hover:bg-blue-700">Save Changes</button>
-                    </div>
+
+                    ${activeTab==='requests' ? `
+                    <div class="bg-white rounded-xl shadow-xl p-8">
+                        <h2 class="text-3xl font-black text-slate-900 mb-6">Appointment Requests</h2>
+                        ${pendingAppts.length===0 ? `<p class="text-center py-12 text-slate-500">No pending requests</p>` : `
+                        <div class="space-y-4">
+                            ${pendingAppts.map(a => `
+                            <div class="p-4 rounded-lg border border-blue-300 bg-blue-50">
+                                <div class="flex justify-between items-start mb-3">
+                                    <div>
+                                        <p class="font-bold text-lg">${a.patientName}</p>
+                                        <p class="text-sm text-slate-600">📅 ${a.date} at ${a.time}</p>
+                                        <p class="text-sm text-slate-700 mt-2 font-medium">Reason: ${a.reason}</p>
+                                    </div>
+                                    <span class="bg-blue-200 text-blue-700 px-3 py-1 rounded-full text-xs font-bold">⏳ PENDING</span>
+                                </div>
+                                <div class="flex gap-2 mt-4">
+                                    <button onclick="acceptAppt('${a.id}')" class="flex-1 bg-green-600 text-white px-3 py-2 rounded-lg font-bold hover:bg-green-700">✓ Accept</button>
+                                    <button onclick="rejectAppt('${a.id}')" class="flex-1 bg-red-600 text-white px-3 py-2 rounded-lg font-bold hover:bg-red-700">✕ Reject</button>
+                                </div>
+                            </div>`).join('')}
+                        </div>`}
+                    </div>` : ''}
+
+                    ${activeTab==='schedule' ? `
+                    <div class="bg-white rounded-xl shadow-xl p-8">
+                        <h2 class="text-3xl font-black text-slate-900 mb-6">Upcoming Schedule</h2>
+                        ${scheduledAppts.length===0 ? `<p class="text-center py-12 text-slate-500">No scheduled appointments</p>` : `
+                        <div class="space-y-4">
+                            ${scheduledAppts.map(a => `
+                            <div class="p-4 rounded-lg border border-green-200 bg-slate-50 flex items-center justify-between">
+                                <div class="flex gap-4 items-center">
+                                    <div class="bg-blue-600 text-white p-3 rounded-lg text-center min-w-[80px]">
+                                        <p class="text-xs uppercase font-bold opacity-80">${new Date(a.date).toLocaleDateString(undefined, {weekday:'short'})}</p>
+                                        <p class="text-xl font-black">${a.time}</p>
+                                    </div>
+                                    <div>
+                                        <p class="font-bold text-slate-900">${a.patientName}</p>
+                                        <p class="text-sm text-slate-500">${a.date}</p>
+                                        <p class="text-xs text-slate-400">Reason: ${a.reason}</p>
+                                    </div>
+                                </div>
+                                <button onclick="deleteAppt('${a.id}')" class="text-slate-400 hover:text-red-600 p-2">
+                                    🗑️
+                                </button>
+                            </div>`).join('')}
+                        </div>`}
+                    </div>` : ''}
                 </div>
-            </div>` : ''}
-        </div>`;
 
-        // Keep focus in search input after re-render
-        if (activeTab === 'patients' && patientSearch) {
-            const input = document.getElementById('patientSearchInput');
-            if (input) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
-        }
-    };
+                ${showAddBillModal ? `
+                <div class="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
+                    <div class="bg-white rounded-xl p-8 max-w-md w-full shadow-2xl">
+                        <h3 class="text-2xl font-black mb-4 text-slate-900">Add Bill</h3>
+                        
+                        <div class="relative mb-3">
+                            <label class="text-xs font-bold text-slate-500 uppercase">Patient Search</label>
+                            <input type="text" id="billSearchBox" 
+                                value="${billSearchInput}"
+                                placeholder="${billFormData.patientName || 'Type name or phone...'}"
+                                oninput="updateBillSearch(this.value)" 
+                                class="w-full p-3 border-2 border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 font-semibold"
+                                autocomplete="off"
+                            />
+                            
+                            ${billSuggestions.length > 0 ? `
+                            <div class="absolute w-full mt-1 bg-white border border-slate-200 rounded-lg shadow-xl z-50 overflow-hidden">
+                                ${billSuggestions.map(p => `
+                                    <button onclick="selectPatientForBill('${p.id}', '${p.name}')" 
+                                        class="w-full text-left px-4 py-3 hover:bg-blue-50 border-b last:border-0 border-slate-100 transition">
+                                        <p class="font-bold text-slate-900">${p.name}</p>
+                                        <p class="text-xs text-slate-500">${p.phone}</p>
+                                    </button>
+                                `).join('')}
+                            </div>
+                            ` : ''}
+                        </div>
 
-    // ===== SEARCH =====
-    function updateSearch(val) { patientSearch = val; render(); }
-    function clearSearch()     { patientSearch = ''; render(); }
+                        ${billFormData.patientName ? `
+                            <div class="bg-blue-50 p-2 rounded mb-3 flex justify-between items-center">
+                                <span class="text-sm font-bold text-blue-700">Selected: ${billFormData.patientName}</span>
+                                <button onclick="selectPatientForBill('', '')" class="text-xs font-bold text-blue-400 hover:text-blue-600">✕ Clear</button>
+                            </div>
+                        ` : ''}
 
-    // ===== FIRESTORE REAL-TIME LISTENERS =====
-    db.collection('patients').onSnapshot(snap => {
-        allPatients = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        if (!showAddBillModal && !showPatientModal) render();
-    });
-    db.collection('bills').onSnapshot(snap => {
-        bills = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        if (!showAddBillModal && !showPatientModal) render();
-    });
-    db.collection('appointments').onSnapshot(snap => {
-        appointments = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        if (!showAddBillModal && !showPatientModal) render();
-    });
+                        <input type="text" id="billService" value="${billFormData.service}" oninput="billFormData.service = this.value" placeholder="Service (e.g. Consultation)" class="w-full p-3 border rounded-lg mb-3" />
+                        <input type="number" id="billAmount" value="${billFormData.amount}" oninput="billFormData.amount = this.value" placeholder="Amount ($)" class="w-full p-3 border rounded-lg mb-6" />
+                        
+                        <div class="flex gap-3">
+                            <button onclick="closeAddBillModal()" class="flex-1 bg-slate-200 text-slate-700 px-4 py-3 rounded-lg font-bold">Cancel</button>
+                            <button onclick="createBill()" class="flex-1 bg-blue-600 text-white px-4 py-3 rounded-lg font-bold hover:bg-blue-700">Create Bill</button>
+                        </div>
+                    </div>
+                </div>` : ''}
 
-    // ===== ACTIONS =====
-    function switchTab(tab) { activeTab = tab; patientSearch = ''; render(); }
+                ${showPatientModal && selectedPatient ? `
+                <div class="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
+                    <div class="bg-white rounded-xl p-8 max-w-2xl w-full shadow-2xl max-h-[90vh] overflow-y-auto">
+                        <div class="flex justify-between items-start mb-4">
+                            <h3 class="text-2xl font-black text-slate-900">Patient Report: ${selectedPatient.name}</h3>
+                            <button onclick="closePatientModal()" class="text-slate-400 hover:text-slate-600 font-black text-xl">✕</button>
+                        </div>
+                        
+                        <div class="grid grid-cols-2 gap-4 mb-6 bg-slate-50 p-4 rounded-lg border border-slate-200">
+                            <div>
+                                <p class="text-xs font-bold text-slate-500 uppercase tracking-wider">Age</p>
+                                <input type="text" id="patientAge" value="${selectedPatient.age||''}" placeholder="Enter Age" class="w-full p-2 border rounded mt-1 text-sm focus:border-blue-500" />
+                            </div>
+                            <div>
+                                <p class="text-xs font-bold text-slate-500 uppercase tracking-wider">Blood Type</p>
+                                <input type="text" id="patientBlood" value="${selectedPatient.bloodType||''}" placeholder="Enter Blood Type" class="w-full p-2 border rounded mt-1 text-sm focus:border-blue-500" />
+                            </div>
+                        </div>
 
-    function openAddBillModal()  { showAddBillModal = true; render(); }
-    function closeAddBillModal() { showAddBillModal = false; billFormData = { patientId:'', patientName:'', service:'', amount:'' }; render(); }
+                        <label class="block font-bold mb-2 text-slate-700">Current Symptoms (Profile)</label>
+                        <textarea id="patientSymptoms" class="w-full p-3 border rounded mb-6 focus:border-blue-500" rows="3" placeholder="Symptoms associated with this patient's profile...">${selectedPatient.symptoms||''}</textarea>
+                        
+                        <div class="border-t pt-6 mb-6">
+                            <label class="block font-black text-lg mb-2 text-slate-900">Add Visit Note</label>
+                            <p class="text-xs text-slate-500 mb-4">Notes for today's session only. These appear in the history below.</p>
+                            <textarea id="visitNote" placeholder="Write doctor's findings for today..." class="w-full p-3 border-2 border-slate-200 rounded-xl mb-3 focus:outline-none focus:border-blue-500" rows="3"></textarea>
+                            
+                            <button onclick="addVisitNote()" class="w-full bg-green-600 text-white py-3 rounded-xl font-black hover:bg-green-700 transition flex items-center justify-center gap-2">
+                                <span>➕</span> Log Visit Note
+                            </button>
+                        </div>
 
-    function selectPatientForBill(id) {
-        const p = allPatients.find(p => p.id === id);
-        if (p) { billFormData.patientId = p.id; billFormData.patientName = p.name; }
-    }
+                        ${selectedPatient.visitHistory?.length > 0 ? `
+                        <label class="block font-bold mb-2 text-slate-700">Visit History</label>
+                        <div class="space-y-3 mb-6 max-h-64 overflow-y-auto pr-2">
+                            ${selectedPatient.visitHistory.slice().reverse().map(v=>`
+                            <div class="p-4 bg-white border border-slate-200 shadow-sm rounded-xl">
+                                <p class="font-black text-blue-600 text-[10px] uppercase mb-1">${v.date}</p>
+                                <p class="text-slate-700 text-sm whitespace-pre-wrap">${v.notes}</p>
+                            </div>`).join('')}
+                        </div>` : ''}
 
-    async function createBill() {
-        const service = document.getElementById('billService')?.value || '';
-        const amount  = parseFloat(document.getElementById('billAmount')?.value || 0);
-        if (!billFormData.patientId || !service || !amount) return alert('Fill all fields and select a patient');
-        await db.collection('bills').add({
-            patientId: billFormData.patientId,
-            patientName: billFormData.patientName,
-            service, amount,
-            status: 'Unpaid',
-            date: new Date().toLocaleString()
-        });
-        showAddBillModal = false;
-        billFormData = { patientId:'', patientName:'', service:'', amount:'' };
-        activeTab = 'bills';
-        render();
-    }
+                        <div class="flex flex-col gap-3 pt-4 border-t">
+                            <div class="flex gap-3">
+                                <button onclick="closePatientModal()" class="flex-1 bg-slate-200 text-slate-700 px-4 py-3 rounded-lg font-bold">Close</button>
+                                <button onclick="savePatientChanges()" class="flex-1 bg-blue-600 text-white px-4 py-3 rounded-lg font-bold hover:bg-blue-700">Save Changes</button>
+                            </div>
+                            <button onclick="deletePatient()" class="w-full bg-red-100 text-red-600 px-4 py-2 rounded-lg font-bold hover:bg-red-600 hover:text-white transition-colors text-sm">
+                                🗑️ Delete Patient Record
+                            </button>
+                        </div>
+                    </div>
+                </div>` : ''}
+            </div>`;
 
-    async function markPaid(id)   { await db.collection('bills').doc(id).update({ status: 'Paid' }); }
-    async function deleteBill(id) { await db.collection('bills').doc(id).delete(); }
-
-    function editPatient(id) {
-        selectedPatient = allPatients.find(p => p.id === id);
-        showPatientModal = true;
-        render();
-    }
-    function closePatientModal() { showPatientModal = false; selectedPatient = null; render(); }
-
-    function addVisitNote() {
-        const note = document.getElementById('visitNote')?.value || '';
-        if (!note.trim()) return alert('Enter visit notes');
-        if (!selectedPatient.visitHistory) selectedPatient.visitHistory = [];
-        selectedPatient.visitHistory.push({ date: new Date().toLocaleString(), notes: note });
-        document.getElementById('visitNote').value = '';
-        render();
-    }
-
-    async function savePatientChanges() {
-        const updates = {
-            age:          document.getElementById('patientAge')?.value || '',
-            bloodType:    document.getElementById('patientBlood')?.value || '',
-            symptoms:     document.getElementById('patientSymptoms')?.value || '',
-            visitHistory: selectedPatient.visitHistory || []
+            // Restore focus and cursor position after re-render
+            if (focusId) {
+                const el = document.getElementById(focusId);
+                if (el) {
+                    el.focus();
+                    const val = el.value;
+                    el.setSelectionRange(val.length, val.length);
+                }
+            }
         };
-        await db.collection('patients').doc(selectedPatient.id).update(updates);
-        showPatientModal = false;
-        selectedPatient = null;
-        activeTab = 'patients';
+
+        window.updateSearch = (val) => { patientSearch = val; render('patientSearchInput'); }
+        window.clearSearch  = () => { patientSearch = ''; render(); }
+        window.updateBillSearch = (val) => { billSearchInput = val; render('billSearchBox'); }
+
+        db.collection('patients').onSnapshot(snap => {
+            allPatients = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            render();
+        });
+        db.collection('bills').onSnapshot(snap => {
+            bills = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            render();
+        });
+        db.collection('appointments').onSnapshot(snap => {
+            appointments = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            render();
+        });
+
+        window.switchTab = (tab) => { activeTab = tab; patientSearch = ''; render(); }
+        window.openAddBillModal  = () => { showAddBillModal = true; billSearchInput = ''; billFormData = { patientId:'', patientName:'', service:'', amount:'' }; render(); }
+        window.closeAddBillModal = () => { showAddBillModal = false; render(); }
+
+        window.selectPatientForBill = (id, name) => {
+            billFormData.patientId = id;
+            billFormData.patientName = name;
+            billSearchInput = ''; 
+            render();
+        }
+
+        window.createBill = async () => {
+            if (!billFormData.patientId || !billFormData.service || !billFormData.amount) return alert('Select patient and fill all fields');
+            await db.collection('bills').add({
+                patientId: billFormData.patientId,
+                patientName: billFormData.patientName,
+                service: billFormData.service,
+                amount: parseFloat(billFormData.amount),
+                status: 'Unpaid',
+                date: new Date().toLocaleString()
+            });
+            showAddBillModal = false;
+            activeTab = 'bills';
+            render();
+        }
+
+        window.markPaid   = async (id) => { await db.collection('bills').doc(id).update({ status: 'Paid' }); }
+        window.deleteBill = async (id) => { await db.collection('bills').doc(id).delete(); }
+
+        window.editPatient = (id) => {
+            selectedPatient = allPatients.find(p => p.id === id);
+            showPatientModal = true;
+            render();
+        }
+        window.closePatientModal = () => { showPatientModal = false; selectedPatient = null; render(); }
+
+        window.addVisitNote = () => {
+            const note = document.getElementById('visitNote')?.value || '';
+            if (!note.trim()) return alert('Enter visit notes');
+            if (!selectedPatient.visitHistory) selectedPatient.visitHistory = [];
+            selectedPatient.visitHistory.push({ date: new Date().toLocaleString(), notes: note });
+            render();
+        }
+
+        window.savePatientChanges = async () => {
+            const updates = {
+                age: document.getElementById('patientAge')?.value || selectedPatient.age || '',
+                bloodType: document.getElementById('patientBlood')?.value || selectedPatient.bloodType || '',
+                symptoms: document.getElementById('patientSymptoms')?.value || selectedPatient.symptoms || '',
+                visitHistory: selectedPatient.visitHistory || []
+            };
+            await db.collection('patients').doc(selectedPatient.id).update(updates);
+            showPatientModal = false;
+            render();
+        }
+
+        window.deletePatient = async () => {
+            if (confirm(`Delete ${selectedPatient.name}?`)) {
+                await db.collection('patients').doc(selectedPatient.id).delete();
+                showPatientModal = false;
+                render();
+            }
+        }
+
+        window.acceptAppt = async (id) => { await db.collection('appointments').doc(id).update({ status: 'Accepted' }); }
+        window.rejectAppt = async (id) => { await db.collection('appointments').doc(id).update({ status: 'Rejected' }); }
+        window.deleteAppt = async (id) => { await db.collection('appointments').doc(id).delete(); }
+
         render();
     }
-
-    async function acceptAppt(id) { await db.collection('appointments').doc(id).update({ status: 'Accepted' }); }
-    async function rejectAppt(id) { await db.collection('appointments').doc(id).update({ status: 'Rejected' }); }
-    async function deleteAppt(id) { await db.collection('appointments').doc(id).delete(); }
-
-    render();
 </script>
 </body>
 </html>
