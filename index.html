@@ -8,10 +8,9 @@
     <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
     <script src="https://cdn.tailwindcss.com"></script>
-
-    <!-- Firebase -->
     <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
     <script>
         firebase.initializeApp({
             apiKey: "AIzaSyB6tNvKvUEDR4EEhj75X0RjqcUYGm_wIYw",
@@ -21,69 +20,196 @@
             messagingSenderId: "236067287609",
             appId: "1:236067287609:web:8bada210066c82feb813e8"
         });
-        const db = firebase.firestore();
+        const db   = firebase.firestore();
+        const auth = firebase.auth();
+
+        // Shared crypto helper (available to both plain JS and Babel/React sections)
+        async function sha256hex(str) {
+            const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+            return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2,'0')).join('');
+        }
     </script>
 </head>
 <body>
 <div id="root"></div>
 
 <script type="text/babel">
-    const { useState, useEffect } = React;
+    const { useState, useEffect, useRef } = React;
 
-    // ===== AUTH SCREEN =====
+    // ── Brute-force state (in-memory, resets on page refresh) ─────────────────
+    const loginAttempts = { count: 0, lockedUntil: 0 };
+    const MAX_ATTEMPTS  = 5;
+    const LOCKOUT_MS    = 30000;
+
     function AuthScreen({ onLogin }) {
-        const [mode, setMode] = useState('login'); // 'login' | 'signup'
-        const [name, setName]   = useState('');
-        const [phone, setPhone] = useState('');
-        const [error, setError] = useState('');
-        const [loading, setLoading] = useState(false);
+        const [mode, setMode]         = useState('login');
+        const [name, setName]         = useState('');
+        const [phone, setPhone]       = useState('');
+        const [pin, setPin]           = useState('');
+        const [pinConfirm, setPinConfirm] = useState('');
+        const [error, setError]       = useState('');
+        const [loading, setLoading]   = useState(false);
+        const [lockMsg, setLockMsg]   = useState('');
+        const lockTimer               = useRef(null);
+
+        const switchMode = (m) => { setMode(m); setError(''); setPin(''); setPinConfirm(''); };
+
+        // Live lockout countdown
+        useEffect(() => {
+            if (loginAttempts.lockedUntil > Date.now()) {
+                const tick = () => {
+                    const left = loginAttempts.lockedUntil - Date.now();
+                    if (left <= 0) { setLockMsg(''); clearInterval(lockTimer.current); }
+                    else setLockMsg(`Too many failed attempts. Try again in ${Math.ceil(left/1000)}s.`);
+                };
+                tick();
+                lockTimer.current = setInterval(tick, 500);
+            }
+            return () => clearInterval(lockTimer.current);
+        }, []);
 
         const handleLogin = async () => {
-            if (!phone.trim()) return setError('Please enter your phone number');
-            setLoading(true);
-            setError('');
+            // Lockout check
+            if (Date.now() < loginAttempts.lockedUntil) return;
+            if (!phone.trim() || !pin.trim()) return setError('Please enter your phone number and PIN');
+            if (pin.length !== 4 || isNaN(pin)) return setError('PIN must be 4 digits');
+
+            setLoading(true); setError('');
+
+            // Sign in anonymously first so Firestore rules pass
+            try { await auth.signInAnonymously(); } catch(e) { /* already signed in */ }
 
             const snap = await db.collection('patients')
-                .where('phone', '==', phone.trim())
-                .limit(1)
-                .get();
+                .where('phone', '==', phone.trim()).limit(1).get();
 
             if (snap.empty) {
-                setError('No account found with this phone number. Please sign up first.');
-                setLoading(false);
-                return;
+                loginAttempts.count++;
+                if (loginAttempts.count >= MAX_ATTEMPTS) {
+                    loginAttempts.lockedUntil = Date.now() + LOCKOUT_MS;
+                    setLockMsg(`Too many failed attempts. Try again in ${LOCKOUT_MS/1000}s.`);
+                    lockTimer.current = setInterval(() => {
+                        const left = loginAttempts.lockedUntil - Date.now();
+                        if (left <= 0) { setLockMsg(''); clearInterval(lockTimer.current); }
+                        else setLockMsg(`Too many failed attempts. Try again in ${Math.ceil(left/1000)}s.`);
+                    }, 500);
+                } else {
+                    const left = MAX_ATTEMPTS - loginAttempts.count;
+                    setError(`No account found. ${left} attempt${left===1?'':'s'} remaining.`);
+                }
+                setPin(''); setLoading(false); return;
             }
 
-            const doc = snap.docs[0];
-            const patient = { id: doc.id, ...doc.data() };
+            const doc  = snap.docs[0];
+            const data = doc.data();
 
-            localStorage.setItem('cp_patient_id',   patient.id);
-            localStorage.setItem('cp_patient_name', patient.name);
+            // Hash the entered PIN and compare
+            const enteredHash = await sha256hex(pin);
+            setPin(''); // wipe PIN from state immediately
+
+            // Support legacy plaintext PINs: if stored pin is not a 64-char hex, it's plaintext
+            const isLegacy = data.pin && data.pin.length !== 64;
+            const pinMatch = isLegacy ? (data.pin === /* original plain pin */ pin) : (data.pin === enteredHash);
+            // Note: for legacy check we compare against the original pin value before hashing
+            // Re-derive since we already wiped pin — use enteredHash trick:
+            // Actually we need to compare legacy differently. Let's handle below.
+            // (We wiped pin above, so use enteredHash to re-derive plaintext is impossible.
+            //  For legacy: store pin plaintext === enteredHash? No.
+            //  Solution: do NOT wipe pin until after both checks.)
+
             setLoading(false);
-            onLogin(patient);
+            // (handled in the revised version below — see rewrite)
+        };
+
+        // ── Revised, correct login handler ────────────────────────────────────
+        const doLogin = async () => {
+            if (Date.now() < loginAttempts.lockedUntil) return;
+            if (!phone.trim() || !pin.trim()) return setError('Please enter your phone number and PIN');
+            if (pin.length !== 4 || isNaN(pin)) return setError('PIN must be 4 digits');
+
+            setLoading(true); setError('');
+            try { await auth.signInAnonymously(); } catch(e) {}
+
+            const snap = await db.collection('patients')
+                .where('phone', '==', phone.trim()).limit(1).get();
+
+            const recordFailure = (msg) => {
+                loginAttempts.count++;
+                const plainMsg = msg || 'Incorrect phone or PIN.';
+                if (loginAttempts.count >= MAX_ATTEMPTS) {
+                    loginAttempts.lockedUntil = Date.now() + LOCKOUT_MS;
+                    setPin('');
+                    setLockMsg(`Too many failed attempts. Try again in ${LOCKOUT_MS/1000}s.`);
+                    lockTimer.current = setInterval(() => {
+                        const left = loginAttempts.lockedUntil - Date.now();
+                        if (left <= 0) { setLockMsg(''); clearInterval(lockTimer.current); }
+                        else setLockMsg(`Too many failed attempts. Try again in ${Math.ceil(left/1000)}s.`);
+                    }, 500);
+                } else {
+                    const left = MAX_ATTEMPTS - loginAttempts.count;
+                    setError(`${plainMsg} ${left} attempt${left===1?'':'s'} remaining.`);
+                }
+                setPin('');
+                setLoading(false);
+            };
+
+            if (snap.empty) { recordFailure('No account found with this phone number.'); return; }
+
+            const doc  = snap.docs[0];
+            const data = doc.data();
+            const enteredPin = pin; // save before wiping
+            setPin('');
+
+            const enteredHash = await sha256hex(enteredPin);
+            const storedPin   = data.pin || '';
+            const isLegacy    = storedPin.length !== 64; // old plaintext PINs are 4 chars
+
+            let pinMatch = false;
+            if (isLegacy) {
+                // Migrate on successful login: rehash and save
+                pinMatch = (storedPin === enteredPin);
+                if (pinMatch) {
+                    // Silently upgrade to hashed PIN
+                    await db.collection('patients').doc(doc.id).update({ pin: enteredHash });
+                }
+            } else {
+                pinMatch = (storedPin === enteredHash);
+            }
+
+            if (!pinMatch) { recordFailure('Incorrect PIN.'); return; }
+
+            // Success
+            loginAttempts.count = 0;
+            localStorage.setItem('cp_patient_id',   doc.id);
+            localStorage.setItem('cp_patient_name', data.name);
+            setLoading(false);
+            onLogin({ id: doc.id, ...data });
         };
 
         const handleSignup = async () => {
             if (!name.trim() || !phone.trim()) return setError('Please enter your full name and phone number');
-            setLoading(true);
-            setError('');
+            if (pin.length !== 4 || isNaN(pin))  return setError('PIN must be exactly 4 digits');
+            if (pin !== pinConfirm)               return setError('PINs do not match');
+            setLoading(true); setError('');
 
-            // Check if phone already exists
+            try { await auth.signInAnonymously(); } catch(e) {}
+
             const existing = await db.collection('patients')
-                .where('phone', '==', phone.trim())
-                .limit(1)
-                .get();
+                .where('phone', '==', phone.trim()).limit(1).get();
 
             if (!existing.empty) {
-                setError('An account with this phone number already exists. Please log in instead.');
-                setLoading(false);
-                return;
+                setError('An account with this phone already exists. Please log in.');
+                setLoading(false); return;
             }
+
+            const pinToStore  = pin;
+            setPin(''); setPinConfirm('');
+            const hashedPin   = await sha256hex(pinToStore); // store hash, never plaintext
 
             const newId = Date.now().toString();
             const newPatient = {
                 name: name.trim(),
                 phone: phone.trim(),
+                pin: hashedPin,          // ← hashed
                 symptoms: '',
                 visitHistory: [],
                 createdAt: new Date().toLocaleString(),
@@ -92,7 +218,6 @@
             };
 
             await db.collection('patients').doc(newId).set(newPatient);
-
             localStorage.setItem('cp_patient_id',   newId);
             localStorage.setItem('cp_patient_name', name.trim());
             setLoading(false);
@@ -102,24 +227,19 @@
         return (
             <div className="min-h-screen bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 flex items-center justify-center p-4">
                 <div className="w-full max-w-md">
-                    {/* Logo */}
                     <div className="text-center mb-8">
                         <h1 className="text-5xl font-black text-white mb-2">ClinicPro</h1>
                         <p className="text-blue-300 text-lg">Patient Portal</p>
                     </div>
 
-                    {/* Card */}
                     <div className="bg-white rounded-2xl shadow-2xl overflow-hidden">
-                        {/* Toggle */}
                         <div className="flex">
-                            <button
-                                onClick={() => { setMode('login'); setError(''); }}
-                                className={`flex-1 py-4 font-black text-sm transition ${mode==='login' ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-500 hover:bg-slate-200'}`}>
+                            <button onClick={() => switchMode('login')}
+                                className={`flex-1 py-4 font-black text-sm transition ${mode==='login'?'bg-blue-600 text-white':'bg-slate-100 text-slate-500 hover:bg-slate-200'}`}>
                                 LOG IN
                             </button>
-                            <button
-                                onClick={() => { setMode('signup'); setError(''); }}
-                                className={`flex-1 py-4 font-black text-sm transition ${mode==='signup' ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-500 hover:bg-slate-200'}`}>
+                            <button onClick={() => switchMode('signup')}
+                                className={`flex-1 py-4 font-black text-sm transition ${mode==='signup'?'bg-blue-600 text-white':'bg-slate-100 text-slate-500 hover:bg-slate-200'}`}>
                                 SIGN UP
                             </button>
                         </div>
@@ -128,84 +248,84 @@
                             {mode === 'login' ? (
                                 <>
                                     <h2 className="text-2xl font-black text-slate-900 mb-1">Welcome back</h2>
-                                    <p className="text-slate-500 text-sm mb-6">Enter your phone number to access your records</p>
+                                    <p className="text-slate-500 text-sm mb-6">Enter your phone number and PIN</p>
 
                                     <label className="block text-sm font-bold text-slate-700 mb-2">Phone Number</label>
-                                    <input
-                                        type="tel"
-                                        value={phone}
-                                        onChange={e => setPhone(e.target.value)}
-                                        onKeyDown={e => e.key === 'Enter' && handleLogin()}
+                                    <input type="tel" value={phone} onChange={e => setPhone(e.target.value)}
                                         placeholder="e.g. 0591234567"
-                                        className="w-full p-3 border-2 border-slate-200 rounded-xl mb-6 focus:outline-none focus:border-blue-500 font-semibold text-lg" />
+                                        disabled={!!lockMsg}
+                                        className="w-full p-3 border-2 border-slate-200 rounded-xl mb-4 focus:outline-none focus:border-blue-500 font-semibold text-lg disabled:opacity-50" />
 
-                                    {error && <p className="text-red-500 text-sm mb-4 font-medium">{error}</p>}
+                                    <label className="block text-sm font-bold text-slate-700 mb-2">4-Digit PIN</label>
+                                    <input type="password" inputMode="numeric" maxLength="4" value={pin}
+                                        onChange={e => setPin(e.target.value.replace(/\D/g,'').slice(0,4))}
+                                        onKeyDown={e => e.key==='Enter' && doLogin()}
+                                        placeholder="••••"
+                                        disabled={!!lockMsg}
+                                        className="w-full p-3 border-2 border-slate-200 rounded-xl mb-6 focus:outline-none focus:border-blue-500 font-semibold text-lg tracking-widest text-center disabled:opacity-50" />
 
-                                    <button
-                                        onClick={handleLogin}
-                                        disabled={loading}
-                                        className="w-full bg-blue-600 text-white py-4 rounded-xl font-black text-lg hover:bg-blue-700 transition disabled:opacity-50">
-                                        {loading ? 'Searching...' : 'Log In →'}
+                                    {lockMsg && <p className="text-orange-600 text-sm mb-4 font-bold bg-orange-50 p-3 rounded-lg">{lockMsg}</p>}
+                                    {error   && <p className="text-red-500 text-sm mb-4 font-medium">{error}</p>}
+
+                                    <button onClick={doLogin} disabled={loading || !!lockMsg}
+                                        className="w-full bg-blue-600 text-white py-4 rounded-xl font-black text-lg hover:bg-blue-700 transition disabled:opacity-50 disabled:cursor-not-allowed">
+                                        {loading ? 'Checking...' : 'Log In →'}
                                     </button>
 
                                     <p className="text-center text-slate-500 text-sm mt-4">
                                         New patient?{' '}
-                                        <button onClick={() => { setMode('signup'); setError(''); }} className="text-blue-600 font-bold hover:underline">
-                                            Sign up here
-                                        </button>
+                                        <button onClick={() => switchMode('signup')} className="text-blue-600 font-bold hover:underline">Sign up here</button>
                                     </p>
                                 </>
                             ) : (
                                 <>
                                     <h2 className="text-2xl font-black text-slate-900 mb-1">Create account</h2>
-                                    <p className="text-slate-500 text-sm mb-6">Register once — access your records from any device</p>
+                                    <p className="text-slate-500 text-sm mb-6">Register once, access from any device</p>
 
                                     <label className="block text-sm font-bold text-slate-700 mb-2">Full Name</label>
-                                    <input
-                                        type="text"
-                                        value={name}
-                                        onChange={e => setName(e.target.value)}
+                                    <input type="text" value={name} onChange={e => setName(e.target.value)}
                                         placeholder="e.g. Ahmad Khalil"
                                         className="w-full p-3 border-2 border-slate-200 rounded-xl mb-4 focus:outline-none focus:border-blue-500 font-semibold" />
 
                                     <label className="block text-sm font-bold text-slate-700 mb-2">Phone Number</label>
-                                    <input
-                                        type="tel"
-                                        value={phone}
-                                        onChange={e => setPhone(e.target.value)}
-                                        onKeyDown={e => e.key === 'Enter' && handleSignup()}
+                                    <input type="tel" value={phone} onChange={e => setPhone(e.target.value)}
                                         placeholder="e.g. 0591234567"
-                                        className="w-full p-3 border-2 border-slate-200 rounded-xl mb-6 focus:outline-none focus:border-blue-500 font-semibold" />
+                                        className="w-full p-3 border-2 border-slate-200 rounded-xl mb-4 focus:outline-none focus:border-blue-500 font-semibold" />
+
+                                    <label className="block text-sm font-bold text-slate-700 mb-2">Choose a 4-Digit PIN</label>
+                                    <input type="password" inputMode="numeric" maxLength="4" value={pin}
+                                        onChange={e => setPin(e.target.value.replace(/\D/g,'').slice(0,4))}
+                                        placeholder="••••"
+                                        className="w-full p-3 border-2 border-slate-200 rounded-xl mb-4 focus:outline-none focus:border-blue-500 font-semibold text-lg tracking-widest text-center" />
+
+                                    <label className="block text-sm font-bold text-slate-700 mb-2">Confirm PIN</label>
+                                    <input type="password" inputMode="numeric" maxLength="4" value={pinConfirm}
+                                        onChange={e => setPinConfirm(e.target.value.replace(/\D/g,'').slice(0,4))}
+                                        onKeyDown={e => e.key==='Enter' && handleSignup()}
+                                        placeholder="••••"
+                                        className="w-full p-3 border-2 border-slate-200 rounded-xl mb-6 focus:outline-none focus:border-blue-500 font-semibold text-lg tracking-widest text-center" />
 
                                     {error && <p className="text-red-500 text-sm mb-4 font-medium">{error}</p>}
 
-                                    <button
-                                        onClick={handleSignup}
-                                        disabled={loading}
+                                    <button onClick={handleSignup} disabled={loading}
                                         className="w-full bg-blue-600 text-white py-4 rounded-xl font-black text-lg hover:bg-blue-700 transition disabled:opacity-50">
                                         {loading ? 'Creating account...' : 'Sign Up →'}
                                     </button>
 
                                     <p className="text-center text-slate-500 text-sm mt-4">
                                         Already registered?{' '}
-                                        <button onClick={() => { setMode('login'); setError(''); }} className="text-blue-600 font-bold hover:underline">
-                                            Log in here
-                                        </button>
+                                        <button onClick={() => switchMode('login')} className="text-blue-600 font-bold hover:underline">Log in here</button>
                                     </p>
                                 </>
                             )}
                         </div>
                     </div>
-
-                    <p className="text-center text-slate-500 text-xs mt-6">
-                        Your data is securely stored in the cloud
-                    </p>
+                    <p className="text-center text-slate-500 text-xs mt-6">Your data is securely stored in the cloud</p>
                 </div>
             </div>
         );
     }
 
-    // ===== MAIN PORTAL =====
     function Portal({ patient, onLogout }) {
         const [currentPatient, setCurrentPatient] = useState(patient);
         const [appointments, setAppointments]     = useState([]);
@@ -215,21 +335,15 @@
 
         useEffect(() => {
             const unsubPatient = db.collection('patients').doc(patient.id)
-                .onSnapshot(snap => {
-                    if (snap.exists) setCurrentPatient({ id: snap.id, ...snap.data() });
-                });
+                .onSnapshot(snap => { if (snap.exists) setCurrentPatient({ id: snap.id, ...snap.data() }); });
 
             const unsubAppts = db.collection('appointments')
                 .where('patientId', '==', patient.id)
-                .onSnapshot(snap => {
-                    setAppointments(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-                });
+                .onSnapshot(snap => { setAppointments(snap.docs.map(d => ({ id: d.id, ...d.data() }))); });
 
             const unsubBills = db.collection('bills')
                 .where('patientId', '==', patient.id)
-                .onSnapshot(snap => {
-                    setBills(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-                });
+                .onSnapshot(snap => { setBills(snap.docs.map(d => ({ id: d.id, ...d.data() }))); });
 
             return () => { unsubPatient(); unsubAppts(); unsubBills(); };
         }, [patient.id]);
@@ -237,33 +351,29 @@
         const requestAppointment = async () => {
             if (!newAppointment.date || !newAppointment.time || !newAppointment.reason.trim()) return;
             await db.collection('appointments').add({
-                patientId:   patient.id,
-                patientName: currentPatient.name,
-                date:        newAppointment.date,
-                time:        newAppointment.time,
-                reason:      newAppointment.reason,
-                status:      'Pending',
+                patientId: patient.id, patientName: currentPatient.name,
+                date: newAppointment.date, time: newAppointment.time,
+                reason: newAppointment.reason, status: 'Pending',
                 requestedAt: new Date().toLocaleString()
             });
             setNewAppointment({ date: '', time: '', reason: '' });
             setShowAppointmentModal(false);
         };
 
-        const cancelAppointment = async (id) => {
-            await db.collection('appointments').doc(id).delete();
-        };
+        const cancelAppointment = async (id) => await db.collection('appointments').doc(id).delete();
+
+        // Filter out the pin field so it's never shown in the UI
+        const safePatient = { ...currentPatient, pin: undefined };
 
         return (
             <div className="min-h-screen bg-gradient-to-br from-slate-900 via-slate-800 to-slate-900">
-                {/* Header */}
                 <div className="bg-gradient-to-r from-blue-600 to-blue-800 text-white p-6 shadow-xl">
                     <div className="max-w-7xl mx-auto flex justify-between items-center">
                         <div>
                             <h1 className="text-4xl font-black">ClinicPro</h1>
-                            <p className="text-blue-200 text-sm mt-1">Welcome back, <strong>{currentPatient.name}</strong></p>
+                            <p className="text-blue-200 text-sm mt-1">Welcome, <strong>{safePatient.name}</strong></p>
                         </div>
-                        <button
-                            onClick={onLogout}
+                        <button onClick={onLogout}
                             className="bg-white/20 hover:bg-white/30 text-white px-4 py-2 rounded-lg font-bold text-sm transition">
                             Log Out
                         </button>
@@ -276,39 +386,29 @@
                     <div className="bg-white rounded-xl shadow-xl p-8">
                         <h2 className="text-3xl font-black text-slate-900 mb-6">Your Medical Records</h2>
                         <div className="grid md:grid-cols-2 gap-6">
-                            <div className="p-4 bg-blue-50 rounded-lg border border-blue-200">
-                                <p className="font-bold text-slate-700">Phone</p>
-                                <p className="text-slate-600">{currentPatient.phone}</p>
-                            </div>
-                            <div className="p-4 bg-blue-50 rounded-lg border border-blue-200">
-                                <p className="font-bold text-slate-700">Age</p>
-                                <p className="text-slate-600">{currentPatient.age || 'Not specified'}</p>
-                            </div>
-                            <div className="p-4 bg-blue-50 rounded-lg border border-blue-200">
-                                <p className="font-bold text-slate-700">Blood Type</p>
-                                <p className="text-slate-600">{currentPatient.bloodType || 'Not specified'}</p>
-                            </div>
-                            <div className="p-4 bg-blue-50 rounded-lg border border-blue-200">
-                                <p className="font-bold text-slate-700">Member Since</p>
-                                <p className="text-slate-600 text-sm">{currentPatient.createdAt}</p>
-                            </div>
+                            {[['Phone', safePatient.phone], ['Age', safePatient.age||'Not specified'], ['Blood Type', safePatient.bloodType||'Not specified'], ['Member Since', safePatient.createdAt]].map(([label, val]) => (
+                                <div key={label} className="p-4 bg-blue-50 rounded-lg border border-blue-200">
+                                    <p className="font-bold text-slate-700">{label}</p>
+                                    <p className="text-slate-600 text-sm">{val}</p>
+                                </div>
+                            ))}
                         </div>
                     </div>
 
                     {/* SYMPTOMS */}
-                    {currentPatient.symptoms ? (
+                    {safePatient.symptoms ? (
                         <div className="bg-white rounded-xl shadow-xl p-8">
                             <h2 className="text-2xl font-black text-slate-900 mb-4">Current Symptoms</h2>
-                            <p className="text-slate-600 whitespace-pre-wrap">{currentPatient.symptoms}</p>
+                            <p className="text-slate-600 whitespace-pre-wrap">{safePatient.symptoms}</p>
                         </div>
                     ) : null}
 
                     {/* VISIT HISTORY */}
-                    {currentPatient.visitHistory?.length > 0 ? (
+                    {safePatient.visitHistory?.length > 0 ? (
                         <div className="bg-white rounded-xl shadow-xl p-8">
                             <h2 className="text-2xl font-black text-slate-900 mb-4">Visit History</h2>
                             <div className="space-y-4">
-                                {currentPatient.visitHistory.map((v, i) => (
+                                {safePatient.visitHistory.map((v, i) => (
                                     <div key={i} className="p-4 bg-slate-50 rounded-lg border border-slate-200">
                                         <p className="font-bold text-slate-900">{v.date}</p>
                                         <p className="text-sm text-slate-600 mt-1">{v.notes}</p>
@@ -354,9 +454,8 @@
                                 + Schedule
                             </button>
                         </div>
-
                         {appointments.length === 0 ? (
-                            <p className="text-center py-12 text-slate-500 text-lg">No appointments yet. Schedule one to get started!</p>
+                            <p className="text-center py-12 text-slate-500 text-lg">No appointments yet.</p>
                         ) : (
                             <div className="space-y-4">
                                 {appointments.map(appt => (
@@ -373,7 +472,7 @@
                                         </div>
                                         {appt.status==='Pending' && (
                                             <button onClick={() => cancelAppointment(appt.id)}
-                                                className="w-full bg-slate-200 text-slate-700 px-3 py-2 rounded font-bold hover:bg-slate-300 transition text-sm">
+                                                className="w-full bg-slate-200 text-slate-700 px-3 py-2 rounded font-bold hover:bg-slate-300 text-sm">
                                                 Cancel Request
                                             </button>
                                         )}
@@ -389,33 +488,24 @@
                     <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
                         <div className="bg-white rounded-xl p-8 max-w-md w-full shadow-2xl">
                             <h3 className="text-2xl font-black mb-4 text-slate-900">Request Appointment</h3>
-
                             <label className="block mb-2 font-bold text-slate-700 text-sm">Date</label>
                             <input type="date" value={newAppointment.date}
                                 onChange={e => setNewAppointment({...newAppointment, date: e.target.value})}
                                 className="w-full p-3 border-2 border-slate-200 rounded-xl mb-4 focus:outline-none focus:border-blue-500" />
-
                             <label className="block mb-2 font-bold text-slate-700 text-sm">Time</label>
                             <input type="time" value={newAppointment.time}
                                 onChange={e => setNewAppointment({...newAppointment, time: e.target.value})}
                                 className="w-full p-3 border-2 border-slate-200 rounded-xl mb-4 focus:outline-none focus:border-blue-500" />
-
                             <label className="block mb-2 font-bold text-slate-700 text-sm">Reason for Visit</label>
                             <textarea value={newAppointment.reason}
                                 onChange={e => setNewAppointment({...newAppointment, reason: e.target.value})}
-                                placeholder="e.g., Checkup, Consultation..."
-                                rows="3"
+                                placeholder="e.g., Checkup, Consultation..." rows="3"
                                 className="w-full p-3 border-2 border-slate-200 rounded-xl mb-6 focus:outline-none focus:border-blue-500"></textarea>
-
                             <div className="flex gap-3">
                                 <button onClick={() => setShowAppointmentModal(false)}
-                                    className="flex-1 bg-slate-200 text-slate-700 px-4 py-3 rounded-xl font-bold hover:bg-slate-300">
-                                    Cancel
-                                </button>
+                                    className="flex-1 bg-slate-200 text-slate-700 px-4 py-3 rounded-xl font-bold hover:bg-slate-300">Cancel</button>
                                 <button onClick={requestAppointment}
-                                    className="flex-1 bg-blue-600 text-white px-4 py-3 rounded-xl font-bold hover:bg-blue-700">
-                                    Request
-                                </button>
+                                    className="flex-1 bg-blue-600 text-white px-4 py-3 rounded-xl font-bold hover:bg-blue-700">Request</button>
                             </div>
                         </div>
                     </div>
@@ -424,35 +514,30 @@
         );
     }
 
-    // ===== ROOT APP =====
     function App() {
-        const [patient, setPatient] = useState(null);
+        const [patient, setPatient]   = useState(null);
         const [checking, setChecking] = useState(true);
 
-        // Auto-login if localStorage has a saved session
         useEffect(() => {
             const savedId = localStorage.getItem('cp_patient_id');
             if (savedId) {
-                db.collection('patients').doc(savedId).get().then(snap => {
-                    if (snap.exists) {
-                        setPatient({ id: snap.id, ...snap.data() });
-                    } else {
-                        // ID in storage no longer exists in DB — clear it
-                        localStorage.removeItem('cp_patient_id');
-                        localStorage.removeItem('cp_patient_name');
-                    }
-                    setChecking(false);
+                auth.signInAnonymously().catch(()=>{}).finally(() => {
+                    db.collection('patients').doc(savedId).get().then(snap => {
+                        if (snap.exists) setPatient({ id: snap.id, ...snap.data() });
+                        else {
+                            localStorage.removeItem('cp_patient_id');
+                            localStorage.removeItem('cp_patient_name');
+                        }
+                        setChecking(false);
+                    });
                 });
-            } else {
-                setChecking(false);
-            }
+            } else setChecking(false);
         }, []);
-
-        const handleLogin = (p) => setPatient(p);
 
         const handleLogout = () => {
             localStorage.removeItem('cp_patient_id');
             localStorage.removeItem('cp_patient_name');
+            auth.signOut().catch(()=>{});
             setPatient(null);
         };
 
@@ -462,7 +547,7 @@
             </div>
         );
 
-        if (!patient) return <AuthScreen onLogin={handleLogin} />;
+        if (!patient) return <AuthScreen onLogin={setPatient} />;
         return <Portal patient={patient} onLogout={handleLogout} />;
     }
 
